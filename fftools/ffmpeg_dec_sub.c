@@ -134,8 +134,10 @@ static const char *iso639_to_tesseract(const char *lang)
  * suitable for OCR.  Returns an av_malloc'd buffer with white padding;
  * caller frees with av_free().
  *
- * For blocky sources (DVD, <= 8 colors): binary text-body extraction.
- * For anti-aliased sources (PGS, 256-color): luminance-alpha mapping.
+ * One luminance-alpha mapping for every source: anti-aliased renders
+ * (PGS, 256 colors) keep their shading, and blocky sources (DVD, <= 8
+ * colors) keep every level entry the quantizer spread one glyph
+ * across, instead of fragmenting the strokes.
  */
 static uint8_t *bitmap_to_grayscale(const AVSubtitleRect *rect,
                                      int *out_w, int *out_h)
@@ -143,31 +145,14 @@ static uint8_t *bitmap_to_grayscale(const AVSubtitleRect *rect,
     const uint8_t *pixels  = rect->data[0];
     const uint32_t *palette = (const uint32_t *)rect->data[1];
     int w = rect->w, h = rect->h;
-    int nb_colors = FFMIN(rect->nb_colors, 256);
     int ow = w + 2 * GRAYSCALE_PAD;
     int oh = h + 2 * GRAYSCALE_PAD;
     uint8_t *gray;
-    int counts[256] = {0};
-    int text_idx = -1, text_count = 0;
 
     if (w <= 0 || h <= 0)
         return NULL;
     if ((int64_t)ow * oh > INT_MAX)
         return NULL;
-
-    /* Count pixels per palette entry to find the dominant opaque color. */
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++)
-            counts[pixels[y * rect->linesize[0] + x]]++;
-
-    for (int i = 0; i < nb_colors; i++) {
-        uint8_t a = (palette[i] >> 24) & 0xFF;
-        if (a > 128 && counts[i] > text_count) {
-            text_count = counts[i];
-            text_idx = i;
-        }
-    }
-
     /* Allocate with white padding around the bitmap.  Subtitle rects
      * are tightly cropped; Tesseract needs margin for reliable text
      * block detection and line segmentation. */
@@ -176,28 +161,22 @@ static uint8_t *bitmap_to_grayscale(const AVSubtitleRect *rect,
         return NULL;
     memset(gray, 255, ow * oh);
 
-    if (nb_colors <= 8) {
-        /* Blocky sources (DVD 4-color): text-body extraction. */
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++)
-                gray[(y + GRAYSCALE_PAD) * ow + x + GRAYSCALE_PAD] =
-                    (pixels[y * rect->linesize[0] + x] == text_idx)
-                        ? 0 : 255;
-    } else {
-        /* Anti-aliased sources (PGS 256-color): luminance-alpha mapping. */
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++) {
-                int idx = pixels[y * rect->linesize[0] + x];
-                uint32_t c = palette[idx];
-                int r  = (c >> 16) & 0xFF;
-                int g  = (c >> 8)  & 0xFF;
-                int b  =  c        & 0xFF;
-                int a  = (c >> 24) & 0xFF;
-                int lum = (r * 77 + g * 150 + b * 29) >> 8;
-                gray[(y + GRAYSCALE_PAD) * ow + x + GRAYSCALE_PAD] =
-                    255 - (a * lum / 255);
-            }
-    }
+    /* Luminance-alpha mapping for every source: anti-aliased
+     * renders (PGS) keep their shading, and blocky sources (DVD
+     * 4-color) keep every level entry the quantizer spread one
+     * glyph across, instead of fragmenting the strokes. */
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            int idx = pixels[y * rect->linesize[0] + x];
+            uint32_t c = palette[idx];
+            int r  = (c >> 16) & 0xFF;
+            int g  = (c >> 8)  & 0xFF;
+            int b  =  c        & 0xFF;
+            int a  = (c >> 24) & 0xFF;
+            int lum = (r * 77 + g * 150 + b * 29) >> 8;
+            gray[(y + GRAYSCALE_PAD) * ow + x + GRAYSCALE_PAD] =
+                255 - (a * lum / 255);
+        }
 
     *out_w = ow;
     *out_h = oh;
