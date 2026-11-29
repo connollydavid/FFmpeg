@@ -357,6 +357,18 @@ int enc_open(void *opaque, const AVFrame *frame)
                     ASS_DEFAULT_BORDERSTYLE, ASS_DEFAULT_ALIGNMENT);
                 if (ret < 0)
                     return ret;
+            } else if (in_desc && out_desc &&
+                       (in_desc->props & AV_CODEC_PROP_TEXT_SUB) &&
+                       (out_desc->props & AV_CODEC_PROP_TEXT_SUB) &&
+                       out_desc->id == AV_CODEC_ID_WEBVTT) {
+                /* Text-to-text without a decoded header (e.g. ass in mkv
+                 * decoded straight to webvtt): the WebVTT alignment
+                 * annotation reads the ASS header's Style alignment, so
+                 * provide the default header rather than leaving the
+                 * encoder without one. */
+                ret = ff_ass_subtitle_header_default(enc_ctx);
+                if (ret < 0)
+                    return ret;
             }
         }
 
@@ -570,6 +582,95 @@ static int do_subtitle_out(OutputFile *of, OutputStream *ost, AVSubtitle *sub,
                 pkt->pts += av_rescale_q(sub->end_display_time, (AVRational){ 1, 1000 }, pkt->time_base);
         }
         pkt->dts = pkt->pts;
+
+        /* WebVTT cue settings from the ASS alignment: the annotation lets
+         * simple styled text convert without losing where it sits on
+         * screen.  The muxers that know WebVTT settings (the webvtt and
+         * Matroska muxers) carry it; the srt muxer ignores it. */
+        if (enc->codec_id == AV_CODEC_ID_WEBVTT && local_sub.num_rects > 0 &&
+            local_sub.rects[0]->ass) {
+            const char *ass = local_sub.rects[0]->ass;
+            const char *an = strstr(ass, "{\\an");
+            int alignment = -1;
+            char settings[64];
+            const char *vtt_align, *vtt_line;
+            uint8_t *sd;
+
+            if (an && an[4] >= '1' && an[4] <= '9') {
+                alignment = an[4] - '0';
+            } else if (enc->subtitle_header) {
+                /* No inline override: the ASS style's default alignment.
+                 * The ASS header carries Alignment as a positional Style
+                 * column: find its index in the Format line, then read the
+                 * same column from the first Style line. */
+                const char *hdr = enc->subtitle_header;
+                const char *fmt = strstr(hdr, "Format:");
+                const char *style = strstr(hdr, "Style:");
+                av_log(NULL, AV_LOG_DEBUG,
+                       "WebVTT settings: header probe=%s style=%s\n",
+                       hdr ? "found" : "absent", style ? "found" : "absent");
+                if (fmt && style) {
+                    const char *p = fmt + 7;
+                    int field = 0, align_field = -1;
+                    while (p && *p && *p != '\n' && p < style) {
+                        const char *comma = strchr(p, ',');
+                        const char *line_end = strchr(p, '\n');
+                        size_t len = comma && line_end && comma < line_end ? (size_t)(comma - p) : strcspn(p, "\n");
+                        const char *name = p;
+                        while (*name == ' ' && (size_t)(name - p) < len)
+                            name++;
+                        if (len - (size_t)(name - p) >= 9 && strncmp(name, "Alignment", 9) == 0)
+                            align_field = field;
+                        field++;
+                        p = comma && line_end && comma < line_end ? comma + 1 : NULL;
+                    }
+                    if (align_field >= 0) {
+                        const char *s = strchr(style, ',');
+                        int idx = 0;
+                        /* s is the comma that ends field idx; after
+                         * align_field - 1 steps it ends field
+                         * align_field - 1, so the next token is the
+                         * Alignment column. */
+                        while (s && idx < align_field - 1) {
+                            s = strchr(s + 1, ',');
+                            idx++;
+                        }
+                        if (s) {
+                            const char *v = s + 1;
+                            if (*v >= '0' && *v <= '9')
+                                alignment = *v - '0';
+                        }
+                    }
+                }
+            } else {
+                av_log(NULL, AV_LOG_DEBUG, "WebVTT settings: no subtitle_header on the encoder\n");
+            }
+
+            if (alignment >= 1 && alignment <= 9) {
+                switch (alignment % 3) {
+                case 1:  vtt_align = "left";   break;
+                case 2:  vtt_align = "center"; break;
+                default: vtt_align = "right";  break;
+                }
+                switch ((alignment - 1) / 3) {
+                case 0:  vtt_line = "100"; break; /* bottom */
+                case 1:  vtt_line = "50";  break; /* middle */
+                default: vtt_line = "0";   break; /* top */
+                }
+                snprintf(settings, sizeof(settings),
+                         "align:%s line:%s", vtt_align, vtt_line);
+                sd = av_packet_new_side_data(pkt, AV_PKT_DATA_WEBVTT_SETTINGS,
+                                             strlen(settings));
+                if (sd)
+                    memcpy(sd, settings, strlen(settings));
+                av_log(NULL, AV_LOG_DEBUG,
+                       "WebVTT settings annotated: alignment=%d \"%s\"\n",
+                       alignment, settings);
+            } else {
+                av_log(NULL, AV_LOG_DEBUG,
+                       "WebVTT settings: no alignment resolved (an tag absent, header default unparsed)\n");
+            }
+        }
 
         /* PGS: set DTS per HDMV decoder timing model.
          * Use Epoch Start formula (full-screen clear) as a
