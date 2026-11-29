@@ -583,35 +583,66 @@ static int do_subtitle_out(OutputFile *of, OutputStream *ost, AVSubtitle *sub,
         }
         pkt->dts = pkt->pts;
 
-        /* WebVTT cue settings from the ASS alignment: the annotation lets
-         * simple styled text convert without losing where it sits on
-         * screen.  The muxers that know WebVTT settings (the webvtt and
-         * Matroska muxers) carry it; the srt muxer ignores it. */
+        /* WebVTT cue settings from the ASS geometry: the annotation carries
+         * the full lacuna WebVTT can represent (align, line with its anchor
+         * edge, position, size), so simple styled text converts without
+         * losing where it sits. The colors, fonts, outline, karaoke, motion
+         * and drawings stay the burn-in's domain: WebVTT cannot represent
+         * them per-cue. */
         if (enc->codec_id == AV_CODEC_ID_WEBVTT && local_sub.num_rects > 0 &&
             local_sub.rects[0]->ass) {
             const char *ass = local_sub.rects[0]->ass;
             const char *an = strstr(ass, "{\\an");
+            const char *pos = strstr(ass, "{\\pos(");
             int alignment = -1;
-            char settings[64];
-            const char *vtt_align, *vtt_line;
+            int pos_x = -1, pos_y = -1;
+            int margin_l = -1, margin_r = -1, margin_v = -1;
+            char settings[128];
+            int settings_len = 0;
+            const char *vtt_align, *vtt_edge;
             uint8_t *sd;
 
-            if (an && an[4] >= '1' && an[4] <= '9') {
+            /* The inline overrides: \an for the alignment, \pos for the
+             * exact anchor position (PlayRes-relative). */
+            if (an && an[4] >= '1' && an[4] <= '9')
                 alignment = an[4] - '0';
-            } else if (enc->subtitle_header) {
-                /* No inline override: the ASS style's default alignment.
-                 * The ASS header carries Alignment as a positional Style
-                 * column: find its index in the Format line, then read the
-                 * same column from the first Style line. */
+            if (pos) {
+                const char *v = pos + 6;
+                pos_x = (int)strtoul(v, NULL, 10);
+                if ((v = strchr(v, ',')))
+                    pos_y = (int)strtoul(v + 1, NULL, 10);
+            }
+
+            /* The Dialogue line's margins override the style's. The
+             * Dialogue layout is Layer,Start,End,Style,Name,MarginL,
+             * MarginR,MarginV,Effect,Text. */
+            if (!strncmp(ass, "Dialogue:", 9)) {
+                const char *f = ass + 9;
+                int idx = 0;
+                while (f && idx < 7) {
+                    f = strchr(f, ',');
+                    idx++;
+                }
+                if (f) {
+                    margin_l = (int)strtoul(f + 1, NULL, 10);
+                    if ((f = strchr(f + 1, ',')))
+                        margin_r = (int)strtoul(f + 1, NULL, 10);
+                    if ((f = strchr(f + 1, ',')))
+                        margin_v = (int)strtoul(f + 1, NULL, 10);
+                }
+            }
+
+            /* The style's defaults from the ASS header when the dialogue
+             * does not override. The Style line is positional: find each
+             * wanted field's column index in the Format line. */
+            if ((margin_l < 0 || margin_r < 0 || margin_v < 0 || alignment < 0) &&
+                enc->subtitle_header) {
                 const char *hdr = enc->subtitle_header;
                 const char *fmt = strstr(hdr, "Format:");
                 const char *style = strstr(hdr, "Style:");
-                av_log(NULL, AV_LOG_DEBUG,
-                       "WebVTT settings: header probe=%s style=%s\n",
-                       hdr ? "found" : "absent", style ? "found" : "absent");
                 if (fmt && style) {
                     const char *p = fmt + 7;
-                    int field = 0, align_field = -1;
+                    int field = 0, align_idx = -1, ml_idx = -1, mr_idx = -1, mv_idx = -1;
                     while (p && *p && *p != '\n' && p < style) {
                         const char *comma = strchr(p, ',');
                         const char *line_end = strchr(p, '\n');
@@ -619,58 +650,110 @@ static int do_subtitle_out(OutputFile *of, OutputStream *ost, AVSubtitle *sub,
                         const char *name = p;
                         while (*name == ' ' && (size_t)(name - p) < len)
                             name++;
-                        if (len - (size_t)(name - p) >= 9 && strncmp(name, "Alignment", 9) == 0)
-                            align_field = field;
+                        size_t name_len = len - (size_t)(name - p);
+                        if (name_len >= 9 && strncmp(name, "Alignment", 9) == 0)
+                            align_idx = field;
+                        else if (name_len >= 7 && strncmp(name, "MarginL", 7) == 0)
+                            ml_idx = field;
+                        else if (name_len >= 7 && strncmp(name, "MarginR", 7) == 0)
+                            mr_idx = field;
+                        else if (name_len >= 7 && strncmp(name, "MarginV", 7) == 0)
+                            mv_idx = field;
                         field++;
                         p = comma && line_end && comma < line_end ? comma + 1 : NULL;
                     }
-                    if (align_field >= 0) {
+                    /* Walk the first Style line to each wanted column. */
+                    const char *cols[4] = { 0 };
+                    int want[4] = { align_idx, ml_idx, mr_idx, mv_idx };
+                    if (align_idx >= 0 || ml_idx >= 0 || mr_idx >= 0 || mv_idx >= 0) {
                         const char *s = strchr(style, ',');
                         int idx = 0;
-                        /* s is the comma that ends field idx; after
-                         * align_field - 1 steps it ends field
-                         * align_field - 1, so the next token is the
-                         * Alignment column. */
-                        while (s && idx < align_field - 1) {
+                        while (s && idx < 22) {
+                            for (int w = 0; w < 4; w++)
+                                if (want[w] == idx + 1)
+                                    cols[w] = s + 1;
                             s = strchr(s + 1, ',');
                             idx++;
                         }
-                        if (s) {
-                            const char *v = s + 1;
+                        if (alignment < 0 && cols[0]) {
+                            const char *v = cols[0];
                             if (*v >= '0' && *v <= '9')
                                 alignment = *v - '0';
                         }
+                        if (margin_l < 0 && cols[1])
+                            margin_l = (int)strtoul(cols[1], NULL, 10);
+                        if (margin_r < 0 && cols[2])
+                            margin_r = (int)strtoul(cols[2], NULL, 10);
+                        if (margin_v < 0 && cols[3])
+                            margin_v = (int)strtoul(cols[3], NULL, 10);
                     }
                 }
-            } else {
-                av_log(NULL, AV_LOG_DEBUG, "WebVTT settings: no subtitle_header on the encoder\n");
             }
 
-            if (alignment >= 1 && alignment <= 9) {
-                switch (alignment % 3) {
-                case 1:  vtt_align = "left";   break;
-                case 2:  vtt_align = "center"; break;
-                default: vtt_align = "right";  break;
-                }
-                switch ((alignment - 1) / 3) {
-                case 0:  vtt_line = "100"; break; /* bottom */
-                case 1:  vtt_line = "50";  break; /* middle */
-                default: vtt_line = "0";   break; /* top */
-                }
-                snprintf(settings, sizeof(settings),
-                         "align:%s line:%s", vtt_align, vtt_line);
-                sd = av_packet_new_side_data(pkt, AV_PKT_DATA_WEBVTT_SETTINGS,
-                                             strlen(settings));
-                if (sd)
-                    memcpy(sd, settings, strlen(settings));
-                av_log(NULL, AV_LOG_DEBUG,
-                       "WebVTT settings annotated: alignment=%d \"%s\"\n",
-                       alignment, settings);
+            /* Defaults per the ASS spec when nothing specified. */
+            if (alignment < 1 || alignment > 9)
+                alignment = 2;
+            if (margin_l < 0)
+                margin_l = 10;
+            if (margin_r < 0)
+                margin_r = 10;
+            if (margin_v < 0)
+                margin_v = 10;
+
+            /* Build the settings. The line carries the anchor edge: the
+             * alignment's row decides which edge of the cue box the value
+             * positions (bottom row = end, middle = center, top = start). */
+            switch (alignment % 3) {
+            case 1:  vtt_align = "left";   break;
+            case 2:  vtt_align = "center"; break;
+            default: vtt_align = "right";  break;
+            }
+            switch ((alignment - 1) / 3) {
+            case 0:  vtt_edge = "end";    break;
+            case 1:  vtt_edge = "center"; break;
+            default: vtt_edge = "start";  break;
+            }
+
+            if (pos_x >= 0 && pos_y >= 0) {
+                /* \pos is PlayRes-relative: normalize against the encoder's
+                 * PlayRes (set from the video dimensions). */
+                int pw = enc->width > 0 ? enc->width : 384;
+                int ph = enc->height > 0 ? enc->height : 288;
+                int px = FFMIN(FFMAX(pos_x, 0), pw);
+                int py = FFMIN(FFMAX(pos_y, 0), ph);
+                settings_len = snprintf(settings, sizeof(settings),
+                                        "line:%d,%s position:%d",
+                                        py * 100 / ph, vtt_edge,
+                                        px * 100 / pw);
             } else {
+                /* No \pos: margins derive the geometry. Position and size
+                 * come from the horizontal margins; the line's value is the
+                 * vertical margin as a percentage, anchored per the
+                 * alignment's row. */
+                int pw = enc->width > 0 ? enc->width : 384;
+                int ph = enc->height > 0 ? enc->height : 288;
+                int ml = FFMIN(FFMAX(margin_l, 0), pw);
+                int mr = FFMIN(FFMAX(margin_r, 0), pw);
+                int mv = FFMIN(FFMAX(margin_v, 0), ph);
+                int line_val = mv * 100 / ph;
+                settings_len = snprintf(settings, sizeof(settings),
+                                        "align:%s line:%d,%s position:%d size:%d",
+                                        vtt_align, line_val, vtt_edge,
+                                        (ml + (pw - ml - mr) / 2) * 100 / pw,
+                                        (pw - ml - mr) * 100 / pw);
+            }
+
+            if (settings_len > 0) {
+                sd = av_packet_new_side_data(pkt, AV_PKT_DATA_WEBVTT_SETTINGS,
+                                             settings_len);
+                if (sd)
+                    memcpy(sd, settings, settings_len);
                 av_log(NULL, AV_LOG_DEBUG,
-                       "WebVTT settings: no alignment resolved (an tag absent, header default unparsed)\n");
+                       "WebVTT settings annotated: alignment=%d margins=%d/%d/%d pos=%d,%d \"%s\"\n",
+                       alignment, margin_l, margin_r, margin_v, pos_x, pos_y, settings);
             }
         }
+
 
         /* PGS: set DTS per HDMV decoder timing model.
          * Use Epoch Start formula (full-screen clear) as a
