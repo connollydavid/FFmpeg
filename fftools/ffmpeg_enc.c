@@ -787,7 +787,20 @@ static int do_subtitle_out(OutputFile *of, OutputStream *ost, AVSubtitle *sub,
                 int ml = FFMIN(FFMAX(margin_l, 0), pw);
                 int mr = FFMIN(FFMAX(margin_r, 0), pw);
                 int mv = FFMIN(FFMAX(margin_v, 0), ph);
-                int line_val = mv * 100 / ph;
+                /* The WebVTT line percentage counts from the TOP of the
+                 * video; the ASS MarginV counts from the edge the text is
+                 * anchored to (the bottom for the bottom row, the top for
+                 * the top row). Convert so the cue sits where the author
+                 * put it: the bottom row's box bottom at 100% - MarginV,
+                 * the top row's box top at MarginV, the middle row at the
+                 * video's center. */
+                int line_val;
+                if (vtt_edge[0] == 'e')
+                    line_val = 100 - mv * 100 / ph;
+                else if (vtt_edge[0] == 's')
+                    line_val = mv * 100 / ph;
+                else
+                    line_val = 50;
                 settings_len = snprintf(settings, sizeof(settings),
                                         "align:%s line:%d,%s position:%d size:%d",
                                         vtt_align, line_val, vtt_edge,
