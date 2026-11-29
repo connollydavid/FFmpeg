@@ -363,10 +363,21 @@ int enc_open(void *opaque, const AVFrame *frame)
                        out_desc->id == AV_CODEC_ID_WEBVTT) {
                 /* Text-to-text without a decoded header (e.g. ass in mkv
                  * decoded straight to webvtt): the WebVTT alignment
-                 * annotation reads the ASS header's Style alignment, so
-                 * provide the default header rather than leaving the
-                 * encoder without one. */
-                ret = ff_ass_subtitle_header_default(enc_ctx);
+                 * annotation reads the ASS header's Style alignment AND
+                 * normalizes margins against the header's PlayRes, so the
+                 * header's PlayRes must be the VIDEO's dimensions — a
+                 * 384x288 default would put line:3,end at the top of a
+                 * 1080p screen. */
+                int play_res_x = enc_ctx->width > 0 ? enc_ctx->width : 1920;
+                int play_res_y = enc_ctx->height > 0 ? enc_ctx->height : 1080;
+                ret = ff_ass_subtitle_header_full(enc_ctx,
+                    play_res_x, play_res_y,
+                    ASS_DEFAULT_FONT, ASS_DEFAULT_FONT_SIZE,
+                    ASS_DEFAULT_COLOR, ASS_DEFAULT_COLOR,
+                    ASS_DEFAULT_BACK_COLOR, ASS_DEFAULT_BACK_COLOR,
+                    ASS_DEFAULT_BOLD, ASS_DEFAULT_ITALIC,
+                    ASS_DEFAULT_UNDERLINE,
+                    ASS_DEFAULT_BORDERSTYLE, ASS_DEFAULT_ALIGNMENT);
                 if (ret < 0)
                     return ret;
             }
@@ -614,10 +625,14 @@ static int do_subtitle_out(OutputFile *of, OutputStream *ost, AVSubtitle *sub,
             }
 
             /* The Dialogue line's margins override the style's. The
-             * Dialogue layout is Layer,Start,End,Style,Name,MarginL,
-             * MarginR,MarginV,Effect,Text. */
-            if (!strncmp(ass, "Dialogue:", 9)) {
-                const char *f = ass + 9;
+             * decoder-built rect's ass is the dialogue body without the
+             * "Dialogue:" tag (ff_ass_get_dialog emits the field list
+             * directly), so skip the prefix when it is present and parse
+             * the field list either way. */
+            if (!strncmp(ass, "Dialogue:", 9))
+                ass += 9;
+            if (ass[0] >= '0' && ass[0] <= '9') {
+                const char *f = ass;
                 int idx = 0;
                 while (f && idx < 7) {
                     f = strchr(f, ',');
@@ -715,10 +730,28 @@ static int do_subtitle_out(OutputFile *of, OutputStream *ost, AVSubtitle *sub,
             }
 
             if (pos_x >= 0 && pos_y >= 0) {
-                /* \pos is PlayRes-relative: normalize against the encoder's
-                 * PlayRes (set from the video dimensions). */
+                /* \pos is PlayRes-relative: normalize against the header's
+                 * PlayRes (which the init sets from the video dimensions). */
                 int pw = enc->width > 0 ? enc->width : 384;
                 int ph = enc->height > 0 ? enc->height : 288;
+                if (enc->subtitle_header) {
+                    const char *prx = strstr(enc->subtitle_header, "PlayResX:");
+                    const char *pry = strstr(enc->subtitle_header, "PlayResY:");
+                    if (prx) {
+                        const char *v = prx + 9;
+                        while (*v == ' ')
+                            v++;
+                        if (*v >= '0' && *v <= '9')
+                            pw = (int)strtoul(v, NULL, 10);
+                    }
+                    if (pry) {
+                        const char *v = pry + 9;
+                        while (*v == ' ')
+                            v++;
+                        if (*v >= '0' && *v <= '9')
+                            ph = (int)strtoul(v, NULL, 10);
+                    }
+                }
                 int px = FFMIN(FFMAX(pos_x, 0), pw);
                 int py = FFMIN(FFMAX(pos_y, 0), ph);
                 settings_len = snprintf(settings, sizeof(settings),
@@ -729,9 +762,28 @@ static int do_subtitle_out(OutputFile *of, OutputStream *ost, AVSubtitle *sub,
                 /* No \pos: margins derive the geometry. Position and size
                  * come from the horizontal margins; the line's value is the
                  * vertical margin as a percentage, anchored per the
-                 * alignment's row. */
+                 * alignment's row. The percentages are in the header's
+                 * PlayRes space, which the init sets from the video. */
                 int pw = enc->width > 0 ? enc->width : 384;
                 int ph = enc->height > 0 ? enc->height : 288;
+                if (enc->subtitle_header) {
+                    const char *prx = strstr(enc->subtitle_header, "PlayResX:");
+                    const char *pry = strstr(enc->subtitle_header, "PlayResY:");
+                    if (prx) {
+                        const char *v = prx + 9;
+                        while (*v == ' ')
+                            v++;
+                        if (*v >= '0' && *v <= '9')
+                            pw = (int)strtoul(v, NULL, 10);
+                    }
+                    if (pry) {
+                        const char *v = pry + 9;
+                        while (*v == ' ')
+                            v++;
+                        if (*v >= '0' && *v <= '9')
+                            ph = (int)strtoul(v, NULL, 10);
+                    }
+                }
                 int ml = FFMIN(FFMAX(margin_l, 0), pw);
                 int mr = FFMIN(FFMAX(margin_r, 0), pw);
                 int mv = FFMIN(FFMAX(margin_v, 0), ph);
