@@ -513,7 +513,9 @@ static int display_end_segment(AVCodecContext *avctx, AVSubtitle *sub,
     sub->end_display_time   = UINT32_MAX;
     sub->format             = 0;
 
-    // Blank if last object_count was 0.
+    // Blank if last object_count was 0.  The blank event (num_rects == 0)
+    // is the CLEAR in the HDMV model: it carries the clear's presentation
+    // time, which is the previously shown subtitle's true end.
     if (!ctx->presentation.object_count)
         return 1;
     sub->rects = av_calloc(ctx->presentation.object_count, sizeof(*sub->rects));

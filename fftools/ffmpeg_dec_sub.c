@@ -503,6 +503,10 @@ static int flush_ocr_dedup(SubtitleDecContext *ctx,
     int canvas_w, canvas_h, is_ass_encoder;
     int ret;
 
+    av_log(NULL, AV_LOG_DEBUG,
+           "OCR: flush ENTER ctx=%p next_pts=%"PRId64" run_pts=%"PRId64"\n",
+           (void*)ctx, next_pts, ctx->dedup.run_pts);
+
     if (!ctx->dedup.prev_text)
         return 0;
 
@@ -519,6 +523,11 @@ static int flush_ocr_dedup(SubtitleDecContext *ctx,
             duration = 5000; /* fallback: 5 seconds */
         }
     }
+
+    av_log(NULL, AV_LOG_DEBUG,
+           "OCR: flush run pts=%"PRId64" start=%u end=%u next_pts=%"PRId64" -> duration=%ums\n",
+           ctx->dedup.run_pts, ctx->dedup.run_start,
+           ctx->dedup.run_end, next_pts, duration);
 
     /* Discard events shorter than minimum duration */
     {
@@ -606,12 +615,30 @@ int dec_sub_process(SubtitleDecContext *ctx,
             break;
         }
     }
-    if (!need_convert)
+    if (!need_convert) {
+        /* A blank event (a CLEAR in the HDMV model) ends the buffered
+         * run: its pts is the run's true end, so flush with it as the
+         * next pts instead of guessing a duration.  The decoder emits
+         * these blanks for PGS display sets with no objects. */
+        if (ctx->dedup.prev_text) {
+            ret = ensure_ocr_context(ctx, ost);
+            if (ret < 0)
+                return ret;
+            ret = flush_ocr_dedup(ctx, of, ost, pkt, sub->pts);
+            if (ret < 0)
+                return ret;
+            return 1; /* consumed: the clear ends the run */
+        }
         return 0;
+    }
 
     ret = ensure_ocr_context(ctx, ost);
     if (ret < 0)
         return ret;
+
+    av_log(NULL, AV_LOG_DEBUG,
+           "OCR: process sub pts=%"PRId64" start=%u end=%u rects=%u\n",
+           sub->pts, sub->start_display_time, sub->end_display_time, sub->num_rects);
 
     for (i = 0; i < sub->num_rects; i++) {
         AVSubtitleRect *rect = sub->rects[i];
@@ -657,10 +684,20 @@ int dec_sub_process(SubtitleDecContext *ctx,
             return 1; /* consumed */
         }
 
-        /* Bitmap changed -- flush previous buffered run */
-        ret = flush_ocr_dedup(ctx, of, ost, pkt, sub->pts);
-        if (ret < 0)
-            return ret;
+        /* Bitmap changed.  A change at the SAME pts is the encoder's
+         * re-render of the active set (the event lookahead's
+         * overlap handling): replace the buffered run's content
+         * without flushing it, so the run keeps its start and ends
+         * at the next event's start (the PGS decoder reports no end
+         * time; see the duration logic in flush_ocr_dedup). */
+        if (sub->pts != ctx->dedup.run_pts) {
+            av_log(NULL, AV_LOG_DEBUG,
+                   "OCR: flushing at bitmap change, ctx=%p sub->pts=%"PRId64" run_pts=%"PRId64"\n",
+                   (void*)ctx, sub->pts, ctx->dedup.run_pts);
+            ret = flush_ocr_dedup(ctx, of, ost, pkt, sub->pts);
+            if (ret < 0)
+                return ret;
+        }
 
         /* Convert to grayscale */
         gray = bitmap_to_grayscale(rect, &gw, &gh);

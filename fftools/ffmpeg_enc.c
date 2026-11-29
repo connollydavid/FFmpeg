@@ -919,7 +919,11 @@ static int frame_encode(OutputStream *ost, AVFrame *frame, AVPacket *pkt)
         AVSubtitle *subtitle = frame && frame->buf[0] ?
                                (AVSubtitle*)frame->buf[0]->data : NULL;
 
-        if (subtitle && subtitle->num_rects)
+        /* Blank subtitle events (num_rects == 0) are CLEARs: real decoded
+         * events carrying the display's end time.  Pass them through so
+         * consumers can time the previous subtitle's end; only a NULL
+         * frame is the true end of stream. */
+        if (subtitle)
             return do_subtitle_out(of, ost, subtitle, pkt);
 
         /* End of stream: flush any pending buffered events */
